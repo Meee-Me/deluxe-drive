@@ -89,7 +89,10 @@ export const APPS = {
     about: 'Your AI tutor',
     url: 'https://learning-ai-lilac.vercel.app',
     origins: ['https://learning-ai-lilac.vercel.app'],
-    reads: [],
+    // Max keeps the code projects he writes in Deluxe Drive: he can open files from the drive and
+    // save new ones into it (new files only: he never changes or deletes anything there).
+    reads: ['drive'],
+    adds: ['drive'],
   },
   meet: {
     name: 'Deluxe Meet',

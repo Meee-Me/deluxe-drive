@@ -20,6 +20,7 @@ const keys = new Map([
   ['k_translate', { user: { id: 'u_a', name: 'Shivad' }, app: 'translate' }],
   ['k_other', { user: { id: 'u_b', name: 'Other' }, app: 'drive' }],
   ['k_convert', { user: { id: 'u_a', name: 'Shivad' }, app: 'convert' }],
+  ['k_max', { user: { id: 'u_a', name: 'Shivad' }, app: 'max' }],
   ['k_transfer', { user: { id: 'u_a', name: 'Shivad' }, app: 'transfer' }],
 ]);
 let mainCalls = 0;
@@ -141,6 +142,12 @@ assert.equal((await call('DELETE', '/api/db/blobs/conv_1', { token: 'k_convert' 
 assert.equal((await call('GET', '/api/db/blobs/conv_1', { token: T })).status, 200, 'the owner sees it');
 await call('DELETE', '/api/db/blobs/conv_1', { token: T });
 ok('convert key opens files and adds new ones, never changes or deletes');
+assert.equal((await call('PUT', '/api/db/blobs/max_1', { token: 'k_max', raw: new Uint8Array(3), headers: { 'Content-Length': '3' } })).status, 201);
+assert.equal((await call('PUT', '/api/db/blobs/max_1', { token: 'k_max', raw: new Uint8Array(4), headers: { 'Content-Length': '4' } })).status, 409, 'max: no overwriting');
+assert.equal((await call('GET', '/api/db/blobs/max_1', { token: 'k_max' })).status, 200, 'max opens files');
+assert.equal((await call('DELETE', '/api/db/blobs/max_1', { token: 'k_max' })).status, 403, 'max: no deleting');
+await call('DELETE', '/api/db/blobs/max_1', { token: T });
+ok('max key opens files and adds new ones, never changes or deletes');
 
 // Deluxe Transfer only adds new files
 assert.equal((await call('PUT', '/api/db/blobs/tr_1', { token: 'k_transfer', raw: new Uint8Array(3), headers: { 'Content-Length': '3' } })).status, 201);

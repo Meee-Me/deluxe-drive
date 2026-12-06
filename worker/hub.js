@@ -51,6 +51,8 @@ const SCHEMA = [
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
+const isMaxart = (info) => /^application\/x-maxart\b/i.test(info.mime || '') || /\.maxart$/i.test(info.name || '');
+
 function toHex(bytes) {
   return Array.from(new Uint8Array(bytes))
     .map((byte) => byte.toString(16).padStart(2, '0'))
@@ -736,6 +738,10 @@ export class HubCore {
       if (denied) return denied;
       const info = this.blobInfo(who.userId, params.id);
       if (!info) return json(404, { error: 'That file has no stored data.' });
+      // Max artifacts (.maxart) open only inside Deluxe Drive itself, never in other apps.
+      if (isMaxart(info) && who.app !== 'drive' && who.app !== 'main') {
+        return json(403, { error: 'Max artifacts open only in Deluxe Drive.', code: 'drive-only' });
+      }
       return this.streamBlob(request, info, info.name || params.id, false);
     });
 
@@ -788,6 +794,7 @@ export class HubCore {
       if (denied) return denied;
       const info = this.blobInfo(who.userId, params.id);
       if (!info) return json(404, { error: 'That file is not here.' });
+      if (isMaxart(info)) return json(403, { error: 'Max artifacts open only in Deluxe Drive, so they cannot be shared.', code: 'drive-only' });
       const body = await readJsonBody(request);
       const token = this.ensureShare(who.userId, params.id, String(body.name || '').slice(0, 200), info.name || params.id);
       const name = this.shareByToken(token).name;

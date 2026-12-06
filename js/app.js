@@ -1405,6 +1405,20 @@ async function openPreview(node) {
       const docsButton = body.querySelector('[data-docs]');
       if (docsButton) docsButton.addEventListener('click', () => openInDocs(node));
     }
+  } else if (/\.maxart$/i.test(node.name) || String(node.mime || '').startsWith('application/x-maxart')) {
+    // A Max artifact: a page Max made, kept as JSON { type: 'maxart', title, html }. It runs sandboxed, with no access to Drive.
+    openLink.classList.add('hidden');
+    try {
+      const art = JSON.parse(await readText(blob));
+      if (!isCurrent()) return;
+      if (!art || art.type !== 'maxart' || typeof art.html !== 'string') throw new Error('not a maxart');
+      $('#preview-name').textContent = art.title || node.name;
+      body.innerHTML = '<iframe class="preview-frame" sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer"></iframe>';
+      body.firstElementChild.title = art.title || node.name;
+      body.firstElementChild.srcdoc = art.html;
+    } catch {
+      body.innerHTML = '<p class="muted">This Max artifact could not be opened.</p>';
+    }
   } else if (isTextual(kind, node.mime, node.name)) {
     try {
       const text = await readText(blob);

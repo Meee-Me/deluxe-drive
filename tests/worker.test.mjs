@@ -149,6 +149,15 @@ assert.equal((await call('DELETE', '/api/db/blobs/max_1', { token: 'k_max' })).s
 await call('DELETE', '/api/db/blobs/max_1', { token: T });
 ok('max key opens files and adds new ones, never changes or deletes');
 
+// Max artifacts: Max can save them, but only Deluxe Drive can read them back or share them.
+const art = { token: 'k_max', raw: new TextEncoder().encode('{"type":"maxart","html":"<p>hi</p>"}'), headers: { 'Content-Length': '36', 'X-Deluxe-Mime': 'application/x-maxart', 'X-Deluxe-Name': 'Hi.maxart' } };
+assert.equal((await call('PUT', '/api/db/blobs/art_1', art)).status, 201);
+assert.equal((await call('GET', '/api/db/blobs/art_1', { token: 'k_max' })).status, 403, 'max cannot read a maxart');
+assert.equal((await call('GET', '/api/db/blobs/art_1', { token: T })).status, 200, 'drive reads a maxart');
+assert.equal((await call('POST', '/api/files/art_1/share', { token: T, body: {} })).status, 403, 'maxart cannot be shared');
+await call('DELETE', '/api/db/blobs/art_1', { token: T });
+ok('maxart files open only in Deluxe Drive');
+
 // Deluxe Transfer only adds new files
 assert.equal((await call('PUT', '/api/db/blobs/tr_1', { token: 'k_transfer', raw: new Uint8Array(3), headers: { 'Content-Length': '3' } })).status, 201);
 assert.equal((await call('PUT', '/api/db/blobs/tr_1', { token: 'k_transfer', raw: new Uint8Array(4), headers: { 'Content-Length': '4' } })).status, 409, 'no overwriting');

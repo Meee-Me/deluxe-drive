@@ -3,6 +3,7 @@
 // shortcut: no live rooms (Arena stays on the Cloudflare Worker) and files go in the database, so
 // uploads are capped by Vercel's 4.5 MB request limit; move files to Vercel Blob if that bites.
 import { HubCore } from '../worker/hub.js';
+import { blobStore } from './blob-store.js';
 import { MainCore } from '../worker/main/core.js';
 
 const INTERNAL = 'https://deluxe.internal';
@@ -25,6 +26,8 @@ const fail = (status, error) => new Response(JSON.stringify({ error }), { status
 export function createServer({ mainSql, hubSql, env }) {
   const main = new MainCore(mainSql, env, { drive: (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) });
   const hub = new HubCore(hubSql, env, {
+    // Files go to Vercel Blob when it is connected, otherwise into the database.
+    store: env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined,
     verify: (token) => main.handle(new Request(`${INTERNAL}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })),
   });
 

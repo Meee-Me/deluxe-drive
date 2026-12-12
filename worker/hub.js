@@ -308,7 +308,7 @@ export class HubCore {
     this.verified = new Map();
     this.verifyCall = options.verify || null;
     this.store = null;
-    this.store = this.env.FILES ? new R2Store(this.env.FILES) : new SqlStore(this.sql);
+    this.store = options.store || (this.env.FILES ? new R2Store(this.env.FILES) : new SqlStore(this.sql));
     this.routes = [];
     this.defineRoutes();
   }

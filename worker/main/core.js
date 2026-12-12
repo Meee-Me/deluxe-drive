@@ -11,6 +11,7 @@
 // Nothing here touches Node APIs: it takes a SQL handle and an env, so the same
 // code runs in the Durable Object and in the local tests.
 
+import { sqlRepo } from './repo-sql.js';
 import { APPS, appForOrigin, publicApps } from './apps.js';
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
@@ -28,25 +29,6 @@ const MAX_VALUE_BYTES = 1024 * 1024;
 const MAX_LIST = 5000;
 
 const encoder = new TextEncoder();
-
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`,
-  `CREATE TABLE IF NOT EXISTS accounts (
-     id TEXT PRIMARY KEY, name TEXT NOT NULL, name_lc TEXT NOT NULL UNIQUE, handle TEXT NOT NULL UNIQUE,
-     salt TEXT NOT NULL, verifier TEXT NOT NULL, created_at INTEGER, updated_at INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS sessions (
-     token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, app TEXT NOT NULL,
-     created_at INTEGER, expires_at INTEGER, last_seen INTEGER)`,
-  `CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id, app)`,
-  `CREATE TABLE IF NOT EXISTS grants (account_id TEXT NOT NULL, app TEXT NOT NULL, created_at INTEGER, PRIMARY KEY (account_id, app))`,
-  `CREATE TABLE IF NOT EXISTS device_codes (
-     code_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS codes (
-     code_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, app TEXT NOT NULL, origin TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS data (
-     account_id TEXT NOT NULL, app TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL, updated_at INTEGER,
-     PRIMARY KEY (account_id, app, key))`,
-];
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -171,7 +153,8 @@ export class MainCore {
   // options.drive(path, init) talks to Deluxe Drive; the Worker passes a
   // function that uses the DRIVE service binding or DRIVE_URL.
   constructor(sql, env, options = {}) {
-    this.sql = sql;
+    // options.repo: where accounts, sessions and data are kept (repo-sql.js by default; repo-blob.js is Vercel Blob).
+    this.repo = options.repo || sqlRepo(sql);
     this.env = env || {};
     this.driveCall = options.drive || null;
     this.failures = new Map();
@@ -181,27 +164,8 @@ export class MainCore {
 
   // Creates the tables once, on the first request (the database may be remote, so this cannot run in the constructor).
   init() {
-    this.ready = this.ready || (async () => {
-      for (const statement of SCHEMA) await this.sql.exec(statement);
-      try {
-        await this.sql.exec(`ALTER TABLE device_codes ADD COLUMN made_by TEXT DEFAULT ''`);
-      } catch (error) {
-        /* already there */
-      }
-    })();
+    this.ready = this.ready || this.repo.init();
     return this.ready;
-  }
-
-  async all(query, ...params) {
-    return (await this.sql.exec(query, ...params)).toArray();
-  }
-
-  async one(query, ...params) {
-    return (await this.all(query, ...params))[0] || null;
-  }
-
-  async run(query, ...params) {
-    await this.sql.exec(query, ...params);
   }
 
   async drive(path, init) {
@@ -239,19 +203,19 @@ export class MainCore {
 
   async accountById(id) {
     if (!ID_PATTERN.test(String(id || ''))) return null;
-    return (await this.one(`SELECT * FROM accounts WHERE id = ?`, id));
+    return this.repo.account(id);
   }
 
   async accountByName(name) {
     const clean = String(name || '').trim().toLowerCase();
     if (!clean) return null;
-    return (await this.one(`SELECT * FROM accounts WHERE name_lc = ?`, clean));
+    return this.repo.accountByNameLc(clean);
   }
 
   async accountByHandle(handle) {
     const clean = String(handle || '').trim().toLowerCase();
     if (!clean) return null;
-    return (await this.one(`SELECT * FROM accounts WHERE handle = ?`, clean));
+    return this.repo.accountByHandle(clean);
   }
 
   async verifierFor(hash) {
@@ -260,17 +224,9 @@ export class MainCore {
 
   async insertAccount({ id, name, salt, hash, handle }) {
     const now = Date.now();
-    await this.run(
-      `INSERT INTO accounts (id, name, name_lc, handle, salt, verifier, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      id,
-      name,
-      name.toLowerCase(),
-      handle,
-      salt,
-      await this.verifierFor(hash),
-      now,
-      now
-    );
+    await this.repo.insertAccount({
+      id, name, name_lc: name.toLowerCase(), handle, salt, verifier: await this.verifierFor(hash), created_at: now, updated_at: now,
+    });
     return (await this.accountById(id));
   }
 
@@ -327,11 +283,10 @@ export class MainCore {
   async fakeSalt(name) {
     let secret = this.env.DELUXE_FAKE_SECRET || '';
     if (!secret) {
-      const row = (await this.one(`SELECT value FROM meta WHERE key = 'fake-secret'`));
-      if (row) secret = row.value;
-      else {
-        secret = randomToken(24);
-        await this.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('fake-secret', ?)`, secret);
+      secret = await this.repo.meta('fake-secret');
+      if (!secret) {
+        await this.repo.metaIfAbsent('fake-secret', randomToken(24));
+        secret = await this.repo.meta('fake-secret');
       }
     }
     const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -361,25 +316,17 @@ export class MainCore {
   }
 
   async deleteAccount(id) {
-    await this.run(`DELETE FROM accounts WHERE id = ?`, id);
-    for (const table of ['sessions', 'grants', 'codes', 'device_codes', 'data']) await this.run(`DELETE FROM ${table} WHERE account_id = ?`, id);
+    await this.repo.deleteAccountAll(id);
   }
 
   /* ---------------- sessions ---------------- */
 
   async createSession(accountId, app, ttlSeconds) {
     const now = Date.now();
-    await this.run(`DELETE FROM sessions WHERE expires_at <= ?`, now);
     const token = `dm_${randomToken(32)}`;
-    await this.run(
-      `INSERT INTO sessions (token_hash, account_id, app, created_at, expires_at, last_seen) VALUES (?, ?, ?, ?, ?, ?)`,
-      await sha256(token),
-      accountId,
-      app,
-      now,
-      now + ttlSeconds * 1000,
-      now
-    );
+    await this.repo.addSession({
+      token_hash: await sha256(token), account_id: accountId, app, created_at: now, expires_at: now + ttlSeconds * 1000, last_seen: now,
+    }, now);
     return { token, expiresIn: ttlSeconds };
   }
 
@@ -387,16 +334,16 @@ export class MainCore {
     const clean = String(token || '');
     if (!clean) return null;
     const hash = await sha256(clean);
-    const row = (await this.one(`SELECT * FROM sessions WHERE token_hash = ?`, hash));
+    const row = await this.repo.session(hash);
     if (!row) return null;
     const now = Date.now();
     if (row.expires_at <= now) {
-      await this.run(`DELETE FROM sessions WHERE token_hash = ?`, hash);
+      await this.repo.deleteSession(hash);
       return null;
     }
     if (now - (row.last_seen || 0) > 60 * 60 * 1000) {
       const ttl = row.app === 'main' ? MAIN_SESSION_SECONDS : APP_SESSION_SECONDS;
-      await this.run(`UPDATE sessions SET last_seen = ?, expires_at = ? WHERE token_hash = ?`, now, now + ttl * 1000, hash);
+      await this.repo.touchSession(hash, now, now + ttl * 1000);
     }
     const account = (await this.accountById(row.account_id));
     if (!account) return null;
@@ -404,7 +351,7 @@ export class MainCore {
   }
 
   async dropSession(token) {
-    await this.run(`DELETE FROM sessions WHERE token_hash = ?`, await sha256(String(token || '')));
+    await this.repo.deleteSession(await sha256(String(token || '')));
   }
 
   /* ---------------- who is asking ---------------- */
@@ -459,16 +406,7 @@ export class MainCore {
 
   async listData(accountId, app, { prefix = '', desc = false, limit = MAX_LIST, values = true } = {}) {
     const count = Math.max(1, Math.min(MAX_LIST, Number(limit) || MAX_LIST));
-    const rows = (await this.all(
-      `SELECT key, ${values ? 'json,' : ''} updated_at FROM data
-       WHERE account_id = ? AND app = ? AND substr(key, 1, ?) = ?
-       ORDER BY key ${desc ? 'DESC' : 'ASC'} LIMIT ?`,
-      accountId,
-      app,
-      prefix.length,
-      prefix,
-      count
-    ));
+    const rows = await this.repo.listData(accountId, app, prefix, desc, count, values);
     return rows.map((row) => ({
       key: row.key,
       ...(values ? { value: JSON.parse(row.json) } : {}),
@@ -477,7 +415,7 @@ export class MainCore {
   }
 
   async getData(accountId, app, key) {
-    const row = (await this.one(`SELECT json, updated_at FROM data WHERE account_id = ? AND app = ? AND key = ?`, accountId, app, key));
+    const row = await this.repo.getData(accountId, app, key);
     return row ? { value: JSON.parse(row.json), updatedAt: row.updated_at } : undefined;
   }
 
@@ -485,36 +423,19 @@ export class MainCore {
     if (!DATA_KEY.test(String(key || ''))) throw fail('That data key is not valid.', 400);
     const text = JSON.stringify(value === undefined ? null : value);
     if (text.length > MAX_VALUE_BYTES) throw fail('That is too much to save in one item.', 413);
-    await this.run(
-      `INSERT INTO data (account_id, app, key, json, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (account_id, app, key) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at`,
-      accountId,
-      app,
-      key,
-      text,
-      Date.now()
-    );
+    await this.repo.putData(accountId, app, key, text, Date.now());
   }
 
   async deleteData(accountId, app, key) {
-    await this.run(`DELETE FROM data WHERE account_id = ? AND app = ? AND key = ?`, accountId, app, key);
+    await this.repo.deleteData(accountId, app, key);
   }
 
   async clearData(accountId, app, prefix = '') {
-    await this.run(
-      `DELETE FROM data WHERE account_id = ? AND app = ? AND substr(key, 1, ?) = ?`,
-      accountId,
-      app,
-      prefix.length,
-      prefix
-    );
+    await this.repo.clearData(accountId, app, prefix);
   }
 
   async usage(accountId) {
-    return (await this.all(
-      `SELECT app, COUNT(*) AS items, COALESCE(SUM(LENGTH(json)), 0) AS bytes FROM data WHERE account_id = ? GROUP BY app`,
-      accountId
-    ));
+    return this.repo.usage(accountId);
   }
 
   /* ---------------- sign-in for websites ---------------- */
@@ -536,25 +457,16 @@ export class MainCore {
 
   async createCode(accountId, app, origin) {
     const now = Date.now();
-    await this.run(`DELETE FROM codes WHERE expires_at <= ? OR (account_id = ? AND app = ?)`, now, accountId, app);
     const code = randomToken(24);
-    await this.run(
-      `INSERT INTO codes (code_hash, account_id, app, origin, expires_at) VALUES (?, ?, ?, ?, ?)`,
-      await sha256(`code:${code}`),
-      accountId,
-      app,
-      origin,
-      now + CODE_SECONDS * 1000
-    );
+    await this.repo.addCode({ code_hash: await sha256(`code:${code}`), account_id: accountId, app, origin, expires_at: now + CODE_SECONDS * 1000 }, now);
     return code;
   }
 
   async takeCode(code) {
     if (!/^[0-9a-f]{48}$/.test(String(code || ''))) return null;
     const hash = await sha256(`code:${code}`);
-    const row = (await this.one(`SELECT * FROM codes WHERE code_hash = ?`, hash));
+    const row = await this.repo.takeCode(hash);
     if (!row) return null;
-    await this.run(`DELETE FROM codes WHERE code_hash = ?`, hash);
     if (row.expires_at <= Date.now()) return null;
     return row;
   }
@@ -669,14 +581,9 @@ export class MainCore {
       let raw = '';
       for (const byte of bytes) raw += DEVICE_ALPHABET[byte % DEVICE_ALPHABET.length];
       const now = Date.now();
-      await this.run(`DELETE FROM device_codes WHERE account_id = ? OR expires_at <= ?`, who.account.id, now);
-      await this.run(
-        `INSERT INTO device_codes (code_hash, account_id, expires_at, made_by) VALUES (?, ?, ?, ?)`,
-        await sha256(`device:${raw}`),
-        who.account.id,
-        now + CODE_SECONDS * 1000,
-        who.app === 'main' ? '' : who.app
-      );
+      await this.repo.addDeviceCode({
+        code_hash: await sha256(`device:${raw}`), account_id: who.account.id, expires_at: now + CODE_SECONDS * 1000, made_by: who.app === 'main' ? '' : who.app,
+      }, now);
       return json(201, { code: raw.replace(/(.{4})(?=.)/g, '$1-'), expiresIn: CODE_SECONDS });
     });
 
@@ -688,8 +595,7 @@ export class MainCore {
       let row = null;
       if (raw.length === 12) {
         const hash = await sha256(`device:${raw}`);
-        row = (await this.one(`SELECT * FROM device_codes WHERE code_hash = ?`, hash));
-        if (row) await this.run(`DELETE FROM device_codes WHERE code_hash = ?`, hash);
+        row = await this.repo.takeDeviceCode(hash);
         if (row && row.expires_at <= Date.now()) row = null;
       }
       if (!row) this.noteFailure(`device:${ip}`);
@@ -727,7 +633,7 @@ export class MainCore {
       if (!taken.row) return badCode();
       const account = (await this.accountById(taken.row.account_id));
       if (!account) return badCode();
-      await this.run(`INSERT OR IGNORE INTO grants (account_id, app, created_at) VALUES (?, ?, ?)`, account.id, app, Date.now());
+      await this.repo.addGrant(account.id, app, Date.now());
       const session = await this.createSession(account.id, app, APP_SESSION_SECONDS);
       return json(200, { token: session.token, expiresIn: session.expiresIn, app, user: publicUser(account) });
     });
@@ -741,12 +647,7 @@ export class MainCore {
     r('GET', '/api/account', async ({ request }) => {
       const [who, denied] = await this.need(request, { mainOnly: true });
       if (denied) return denied;
-      const sessions = (await this.all(
-        `SELECT app, COUNT(*) AS count, MAX(last_seen) AS last_seen FROM sessions
-         WHERE account_id = ? AND app != 'main' AND expires_at > ? GROUP BY app`,
-        who.account.id,
-        Date.now()
-      ));
+      const sessions = await this.repo.appSessions(who.account.id, Date.now());
       return json(200, {
         user: publicUser(who.account),
         createdAt: who.account.created_at,
@@ -767,7 +668,7 @@ export class MainCore {
       const other = (await this.accountByName(name));
       if (other && other.id !== who.account.id) return json(409, { error: 'That name is already used. Choose another.' });
       // The handle (and so a Deluxe Mail address) never changes after the account is made.
-      await this.run(`UPDATE accounts SET name = ?, name_lc = ?, updated_at = ? WHERE id = ?`, name, name.toLowerCase(), Date.now(), who.account.id);
+      await this.repo.renameAccount(who.account.id, name, Date.now());
       return json(200, { user: publicUser((await this.accountById(who.account.id))) });
     });
 
@@ -781,15 +682,9 @@ export class MainCore {
       if (!HEX_PATTERN.test(String(body.salt || '')) || !HEX_PATTERN.test(String(body.hash || ''))) {
         return json(400, { error: 'That password could not be saved.' });
       }
-      await this.run(
-        `UPDATE accounts SET salt = ?, verifier = ?, updated_at = ? WHERE id = ?`,
-        body.salt,
-        await this.verifierFor(body.hash),
-        Date.now(),
-        who.account.id
-      );
+      await this.repo.setPassword(who.account.id, body.salt, await this.verifierFor(body.hash), Date.now());
       // Every other sign-in ends; this one stays.
-      await this.run(`DELETE FROM sessions WHERE account_id = ? AND token_hash != ?`, who.account.id, who.hash);
+      await this.repo.deleteSessions(who.account.id, { exceptHash: who.hash });
       return json(200, { ok: true });
     });
 
@@ -797,10 +692,10 @@ export class MainCore {
       const [who, denied] = await this.need(request, { mainOnly: true });
       if (denied) return denied;
       if (params.app === 'main') {
-        await this.run(`DELETE FROM sessions WHERE account_id = ? AND app = 'main' AND token_hash != ?`, who.account.id, who.hash);
+        await this.repo.deleteSessions(who.account.id, { app: 'main', exceptHash: who.hash });
       } else {
-        await this.run(`DELETE FROM sessions WHERE account_id = ? AND app = ?`, who.account.id, params.app);
-        await this.run(`DELETE FROM grants WHERE account_id = ? AND app = ?`, who.account.id, params.app);
+        await this.repo.deleteSessions(who.account.id, { app: params.app });
+        await this.repo.deleteGrant(who.account.id, params.app);
       }
       return json(200, { ok: true });
     });
@@ -833,7 +728,7 @@ export class MainCore {
       const body = await readJsonBody(request);
       const target = this.target(body.return, body.app);
       if (!target) return json(400, { error: 'That website is not a Deluxe website, so it cannot use your Deluxe account.', code: 'unknown-site' });
-      const granted = !!(await this.one(`SELECT 1 AS ok FROM grants WHERE account_id = ? AND app = ?`, who.account.id, target.app));
+      const granted = await this.repo.hasGrant(who.account.id, target.app);
       return json(200, { app: target.app, name: APPS[target.app].name, origin: target.origin, approved: granted });
     });
 
@@ -843,7 +738,7 @@ export class MainCore {
       const body = await readJsonBody(request);
       const target = this.target(body.return, body.app);
       if (!target) return json(400, { error: 'That website is not a Deluxe website.', code: 'unknown-site' });
-      await this.run(`INSERT OR IGNORE INTO grants (account_id, app, created_at) VALUES (?, ?, ?)`, who.account.id, target.app, Date.now());
+      await this.repo.addGrant(who.account.id, target.app, Date.now());
       const code = await this.createCode(who.account.id, target.app, target.origin);
       const back = new URL(target.url);
       back.hash = `deluxe_code=${code}`;

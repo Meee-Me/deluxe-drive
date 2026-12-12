@@ -154,7 +154,7 @@ export const APPS = {
     // The one address this site may sign in from. Exact match only: never a wildcard (anyone can create
     // "deluxe-messenger-anything.vercel.app"). Its server (a Supabase Edge Function) only asks Deluxe Main
     // who a sign-in belongs to; it saves nothing here, so it has no key, reads nothing and adds nothing.
-    origins: ['https://messenger.deluxemain.com', 'https://deluxe-messenger.vercel.app'],
+    origins: ['https://messenger.deluxemain.com'],
     reads: [],
   },
   workspace: {

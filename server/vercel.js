@@ -4,6 +4,8 @@
 // uploads are capped by Vercel's 4.5 MB request limit; move files to Vercel Blob if that bites.
 import { HubCore } from '../worker/hub.js';
 import { blobStore } from './blob-store.js';
+import { blobRepo } from '../worker/main/repo-blob.js';
+import * as blobModule from '@vercel/blob';
 import { MainCore } from '../worker/main/core.js';
 
 const INTERNAL = 'https://deluxe.internal';
@@ -23,8 +25,10 @@ function withCors(request, response) {
 const fail = (status, error) => new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } });
 
 // mainSql / hubSql: { exec(query, ...params) -> Promise<{ toArray() }> }, the shape the cores expect.
-export function createServer({ mainSql, hubSql, env, store }) {
-  const main = new MainCore(mainSql, env, { drive: (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) });
+export function createServer({ mainSql, hubSql, env, store, mainRepo }) {
+  // MAIN_STORE=blob keeps accounts, sessions and saved items in Vercel Blob instead of the database.
+  const repo = mainRepo || (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN ? blobRepo(blobModule) : undefined);
+  const main = new MainCore(mainSql, env, { repo, drive: (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) });
   const hub = new HubCore(hubSql, env, {
     // Files go to Vercel Blob when it is connected, otherwise into the database.
     store: store || (env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined),

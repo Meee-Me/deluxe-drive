@@ -37,3 +37,24 @@ export class FakeR2 {
   }
 }
 
+
+// A stand-in for the @vercel/blob module (a private store in memory): the same rules that matter here.
+export class FakeBlob {
+  constructor() { this.m = new Map(); }
+  async put(path, body, o = {}) {
+    if (o.allowOverwrite === false && this.m.has(path)) throw new Error('This blob already exists, use `allowOverwrite: true` to overwrite it.');
+    this.m.set(path, { text: String(body), at: new Date().toISOString() });
+    return { pathname: path };
+  }
+  async get(path) {
+    const e = this.m.get(path);
+    return e ? { statusCode: 200, stream: new Response(e.text).body } : null;
+  }
+  async list({ prefix = '', cursor, limit = 1000 } = {}) {
+    const all = [...this.m.keys()].filter((k) => k.startsWith(prefix)).sort();
+    const from = cursor ? Number(cursor) : 0;
+    const page = all.slice(from, from + limit);
+    return { blobs: page.map((k) => ({ pathname: k, size: this.m.get(k).text.length, uploadedAt: this.m.get(k).at })), hasMore: from + limit < all.length, cursor: String(from + limit) };
+  }
+  async del(paths) { for (const p of [].concat(paths)) this.m.delete(p); }
+}

@@ -28,8 +28,9 @@ const fail = (status, error) => new Response(JSON.stringify({ error }), { status
 export function createServer({ mainSql, hubSql, env, store, mainRepo }) {
   // MAIN_STORE=blob keeps accounts, sessions and saved items in Vercel Blob instead of the database.
   const repo = mainRepo || (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN ? blobRepo(blobModule) : undefined);
-  const main = new MainCore(mainSql, env, { repo, drive: (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) });
-  const hub = new HubCore(hubSql, env, {
+  // Without a database (hubSql missing) only Deluxe Main works; Deluxe Drive's file routes answer 503.
+  const main = new MainCore(mainSql, env, { repo, drive: hubSql ? (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) : undefined });
+  const hub = !hubSql ? null : new HubCore(hubSql, env, {
     // Files go to Vercel Blob when it is connected, otherwise into the database.
     store: store || (env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined),
     verify: (token) => main.handle(new Request(`${INTERNAL}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })),
@@ -52,7 +53,10 @@ export function createServer({ mainSql, hubSql, env, store, mainRepo }) {
         inner.pathname = pathname.slice('/main'.length);
         return withCors(request, await main.handle(new Request(inner, request)));
       }
-      if (/^\/(api|s)\//.test(pathname)) return withCors(request, await hub.handle(request));
+      if (/^\/(api|s)\//.test(pathname)) {
+        if (!hub) return withCors(request, fail(503, 'Deluxe Drive is not set up yet: add SUPABASE_DB_URL in Vercel.'));
+        return withCors(request, await hub.handle(request));
+      }
       return withCors(request, fail(404, 'Not found.'));
     } catch (error) {
       console.error(error);
@@ -103,7 +107,10 @@ async function poolQuery(url) {
 
 let ready = null;
 export function serverFromEnv(env = process.env) {
-  if (!env.SUPABASE_DB_URL) return Promise.resolve(async () => fail(503, 'The server is not set up: add SUPABASE_DB_URL in Vercel.'));
+  if (!env.SUPABASE_DB_URL) {
+    if (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN) return Promise.resolve(createServer({ env }));
+    return Promise.resolve(async () => fail(503, 'The server is not set up: add SUPABASE_DB_URL in Vercel.'));
+  }
   ready = ready || poolQuery(env.SUPABASE_DB_URL).then((query) => createServer({ mainSql: pgSql(query, 'deluxe_main_'), hubSql: pgSql(query, 'deluxe_hub_'), env }));
   return ready;
 }

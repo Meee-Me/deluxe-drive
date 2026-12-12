@@ -157,6 +157,14 @@ export const APPS = {
     origins: ['https://messenger.deluxemain.com', 'https://deluxe-messenger.vercel.app'],
     reads: [],
   },
+  workspace: {
+    name: 'Deluxe Workspace',
+    about: 'Deploy websites and build with AI',
+    // Change this (and the line below) if the Vercel address is different.
+    url: 'https://workspace.deluxemain.com',
+    origins: ['https://workspace.deluxemain.com', 'https://deluxe-workspace.vercel.app'],
+    reads: [],
+  },
   search: {
     name: 'Deluxe Search',
     about: 'Search the web with AI',

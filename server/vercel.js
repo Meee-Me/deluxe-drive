@@ -5,6 +5,7 @@
 import { HubCore } from '../worker/hub.js';
 import { blobStore } from './blob-store.js';
 import { blobRepo } from '../worker/main/repo-blob.js';
+import { hubBlobRepo } from '../worker/hub-repo-blob.js';
 import * as blobModule from '@vercel/blob';
 import { MainCore } from '../worker/main/core.js';
 
@@ -25,12 +26,16 @@ function withCors(request, response) {
 const fail = (status, error) => new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } });
 
 // mainSql / hubSql: { exec(query, ...params) -> Promise<{ toArray() }> }, the shape the cores expect.
-export function createServer({ mainSql, hubSql, env, store, mainRepo }) {
+export function createServer({ mainSql, hubSql, env, store, mainRepo, hubRepo: givenHubRepo }) {
   // MAIN_STORE=blob keeps accounts, sessions and saved items in Vercel Blob instead of the database.
   const repo = mainRepo || (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN ? blobRepo(blobModule) : undefined);
-  // Without a database (hubSql missing) only Deluxe Main works; Deluxe Drive's file routes answer 503.
-  const main = new MainCore(mainSql, env, { repo, drive: hubSql ? (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) : undefined });
-  const hub = !hubSql ? null : new HubCore(hubSql, env, {
+  // DRIVE_STORE=blob keeps Deluxe Drive's file records and share links in Vercel Blob too.
+  const hubRepo = givenHubRepo || (env.DRIVE_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN ? hubBlobRepo(blobModule) : undefined);
+  // Without a database or a Blob repo for the hub, only Deluxe Main works; Deluxe Drive's file routes answer 503.
+  const hasHub = !!(hubSql || hubRepo);
+  const main = new MainCore(mainSql, env, { repo, drive: hasHub ? (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) : undefined });
+  const hub = !hasHub ? null : new HubCore(hubSql, env, {
+    repo: hubRepo,
     // Files go to Vercel Blob when it is connected, otherwise into the database.
     store: store || (env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined),
     verify: (token) => main.handle(new Request(`${INTERNAL}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })),
@@ -108,7 +113,7 @@ async function poolQuery(url) {
 let ready = null;
 export function serverFromEnv(env = process.env) {
   if (!env.SUPABASE_DB_URL) {
-    if (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN) return Promise.resolve(createServer({ env }));
+    if (env.MAIN_STORE === 'blob' && env.BLOB_READ_WRITE_TOKEN) return Promise.resolve(createServer({ env })); // DRIVE_STORE=blob adds Drive
     return Promise.resolve(async () => fail(503, 'The server is not set up: add SUPABASE_DB_URL in Vercel.'));
   }
   ready = ready || poolQuery(env.SUPABASE_DB_URL).then((query) => createServer({ mainSql: pgSql(query, 'deluxe_main_'), hubSql: pgSql(query, 'deluxe_hub_'), env }));

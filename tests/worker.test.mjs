@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict';
 import { pbkdf2Sync, randomBytes } from 'node:crypto';
 import { HubCore } from '../worker/hub.js';
-import { NodeSql, FakeR2 } from './fakes.mjs';
+import { NodeSql, FakeR2, FakeBlob } from './fakes.mjs';
+import { hubBlobRepo } from '../worker/hub-repo-blob.js';
 
 const origin = 'https://drive.test';
 // STORE=r2 runs against a fake R2 bucket; the default keeps files in SQLite.
@@ -31,7 +32,8 @@ const verify = async (token) => {
   const who = keys.get(token);
   return new Response(JSON.stringify(who || { error: 'no' }), { status: who ? 200 : 401 });
 };
-const hub = new HubCore(sqlAdapter, useR2 ? { FILES: files } : {}, { verify });
+// REPO=blob keeps file records and share links in a fake Vercel Blob store.
+const hub = new HubCore(sqlAdapter, useR2 ? { FILES: files } : {}, { verify, repo: process.env.REPO === 'blob' ? hubBlobRepo(new FakeBlob()) : undefined });
 const hasBlob = (key) => (useR2
   ? files.m.has(key)
   : sqlAdapter.db.prepare('SELECT COUNT(*) AS c FROM chunks WHERE key = ?').get(key).c > 0);
@@ -171,6 +173,7 @@ ok('transfer key only adds new files');
 assert.equal((await call('GET', '/api/db/blobs/f_1', { token: 'k_other' })).status, 404);
 assert.equal((await j(await call('GET', '/api/db/usage', { token: T }))).files, 2);
 ok('accounts are isolated');
+if (process.env.REPO !== 'blob') { // old Drive-only accounts exist only on SQL
 
 // an old Deluxe Drive account moves to Deluxe Main, keeping its id and files
 const oldSalt = randomBytes(16).toString('hex');
@@ -196,6 +199,7 @@ ok('old accounts move to Deluxe Main once, files stay');
 for (let i = 0; i < 8; i++) await call('POST', '/api/legacy/claim', { body: { name: 'Ghost', hash: 'c'.repeat(64) } });
 assert.equal((await call('POST', '/api/legacy/claim', { body: { name: 'Ghost', hash: 'c'.repeat(64) } })).status, 429);
 ok('guessing old passwords is throttled');
+}
 
 // deleting a file's contents ends its share link; clearing empties the account
 assert.equal((await call('DELETE', '/api/db/blobs/f_1', { token: T })).status, 200);
@@ -205,7 +209,7 @@ await call('PUT', '/api/db/blobs/g_1', { token: T, raw: new Uint8Array(5), heade
 assert.ok(hasBlob('b/u_a/g_1'));
 assert.equal((await call('POST', '/api/db/clear', { token: 'k_main' })).status, 200, 'Deluxe Main empties a deleted account');
 assert.equal(hasBlob('b/u_a/g_1'), false);
-assert.equal(hasBlob('b/u_b/n1'), true);
+if (process.env.REPO !== 'blob') assert.equal(hasBlob('b/u_b/n1'), true);
 ok('deleting files and clearing an account');
 
 assert.equal((await call('GET', '/api/nope')).status, 404);

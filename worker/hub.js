@@ -17,6 +17,7 @@
 // same code runs in the Durable Object and in the local tests.
 
 
+import { hubSqlRepo } from './hub-repo-sql.js';
 const SERVER_NAME = 'Deluxe Drive';
 const VERIFY_CACHE_MS = 60 * 1000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,120}$/;
@@ -25,27 +26,6 @@ const SETTINGS_KEY = /^[A-Za-z0-9_.-]{1,60}$/;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
 const encoder = new TextEncoder();
-
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)`,
-  `CREATE TABLE IF NOT EXISTS accounts (
-     id TEXT PRIMARY KEY, name TEXT NOT NULL, name_lc TEXT NOT NULL UNIQUE,
-     salt TEXT NOT NULL, hash TEXT NOT NULL, created_at INTEGER, updated_at INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS nodes (
-     account_id TEXT NOT NULL, id TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (account_id, id))`,
-  `CREATE TABLE IF NOT EXISTS settings (
-     account_id TEXT NOT NULL, key TEXT NOT NULL, json TEXT NOT NULL, PRIMARY KEY (account_id, key))`,
-  `CREATE TABLE IF NOT EXISTS blobs (
-     account_id TEXT NOT NULL, id TEXT NOT NULL, mime TEXT, size INTEGER, updated_at INTEGER,
-     PRIMARY KEY (account_id, id))`,
-  `CREATE TABLE IF NOT EXISTS shares (
-     token TEXT PRIMARY KEY, account_id TEXT NOT NULL, blob_id TEXT NOT NULL, name TEXT, created_at INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS sessions (
-     token TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_id TEXT, scope TEXT, created_at INTEGER, expires_at INTEGER)`,
-  `CREATE TABLE IF NOT EXISTS link_codes (
-     code_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS chunks (key TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (key, idx))`,
-];
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -303,6 +283,8 @@ export class HubCore {
   // one that asks the Main Durable Object in the same Worker.
   constructor(sql, env, options = {}) {
     this.sql = sql;
+    // options.repo: where file records and share links are kept (hub-repo-sql.js by default; hub-repo-blob.js is Vercel Blob).
+    this.repo = options.repo || hubSqlRepo(sql);
     this.env = env || {};
     this.failures = new Map();
     this.verified = new Map();
@@ -317,27 +299,8 @@ export class HubCore {
 
   // Creates the tables once, on the first request (the database may be remote, so this cannot run in the constructor).
   init() {
-    this.ready = this.ready || (async () => {
-      for (const statement of SCHEMA) await this.sql.exec(statement);
-      try {
-        await this.sql.exec(`ALTER TABLE blobs ADD COLUMN name TEXT`);
-      } catch (error) {
-        /* already there */
-      }
-    })();
+    this.ready = this.ready || this.repo.init();
     return this.ready;
-  }
-
-  async all(query, ...params) {
-    return (await this.sql.exec(query, ...params)).toArray();
-  }
-
-  async one(query, ...params) {
-    return (await this.all(query, ...params))[0] || null;
-  }
-
-  async run(query, ...params) {
-    await this.sql.exec(query, ...params);
   }
 
   get files() {
@@ -365,13 +328,13 @@ export class HubCore {
 
   async accountById(id) {
     if (!ID_PATTERN.test(String(id || ''))) return null;
-    return (await this.one(`SELECT * FROM accounts WHERE id = ?`, id));
+    return this.repo.legacyAccount(id);
   }
 
   async accountByName(name) {
     const clean = String(name || '').trim().toLowerCase();
     if (!clean) return null;
-    return (await this.one(`SELECT * FROM accounts WHERE name_lc = ?`, clean));
+    return this.repo.legacyAccountByNameLc(clean);
   }
 
   // A name nobody owns still gets a plausible looking record, so asking for it
@@ -380,11 +343,10 @@ export class HubCore {
   async fakeAccount(name) {
     let secret = this.env.DELUXE_FAKE_SECRET || '';
     if (!secret) {
-      const row = (await this.one(`SELECT value FROM meta WHERE key = 'fake-secret'`));
-      if (row) secret = row.value;
-      else {
-        secret = randomToken(24);
-        await this.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('fake-secret', ?)`, secret);
+      secret = await this.repo.meta('fake-secret');
+      if (!secret) {
+        await this.repo.metaIfAbsent('fake-secret', randomToken(24));
+        secret = await this.repo.meta('fake-secret');
       }
     }
     const clean = String(name || '').trim().slice(0, 24);
@@ -399,9 +361,7 @@ export class HubCore {
   async claimLegacy(name, hash) {
     const account = (await this.accountByName(name));
     if (!account || !safeEqual(account.hash, String(hash || ''))) return null;
-    await this.run(`DELETE FROM accounts WHERE id = ?`, account.id);
-    await this.run(`DELETE FROM sessions WHERE user_id = ?`, account.id);
-    await this.run(`DELETE FROM link_codes WHERE account_id = ?`, account.id);
+    await this.repo.deleteLegacyAccount(account.id);
     return { id: account.id, name: account.name, salt: account.salt };
   }
 
@@ -428,13 +388,13 @@ export class HubCore {
   /* ---------------- nodes and settings ---------------- */
 
   async listNodes(accountId) {
-    return (await this.all(`SELECT json FROM nodes WHERE account_id = ?`, accountId)).map((row) => JSON.parse(row.json));
+    return (await this.repo.legacyNodes(accountId)).map((json) => JSON.parse(json));
   }
 
   /* ---------------- file contents ---------------- */
 
   async blobInfo(accountId, blobId) {
-    const row = (await this.one(`SELECT mime, size, updated_at, name FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId));
+    const row = await this.repo.blobRow(accountId, blobId);
     const key = this.blobKey(accountId, blobId);
     if (!row || !key) return null;
     return { key, size: Number(row.size) || 0, mime: row.mime || 'application/octet-stream', updatedAt: row.updated_at, name: row.name || '' };
@@ -460,17 +420,7 @@ export class HubCore {
   }
 
   async recordBlob(accountId, blobId, size, cleanMime, name) {
-    await this.run(
-      `INSERT INTO blobs (account_id, id, mime, size, updated_at, name) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT (account_id, id) DO UPDATE SET mime = excluded.mime, size = excluded.size,
-         updated_at = excluded.updated_at, name = excluded.name`,
-      accountId,
-      blobId,
-      cleanMime,
-      size,
-      Date.now(),
-      String(name || '').slice(0, 200) || null
-    );
+    await this.repo.saveBlobRow({ account_id: accountId, id: blobId, mime: cleanMime, size, updated_at: Date.now(), name: String(name || '').slice(0, 200) || null });
     return size;
   }
 
@@ -478,16 +428,13 @@ export class HubCore {
     const key = this.blobKey(accountId, blobId);
     if (!key) return false;
     await this.files.delete(key);
-    await this.run(`DELETE FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId);
+    await this.repo.deleteBlobRow(accountId, blobId);
     (await this.revokeShare(accountId, blobId));
     return true;
   }
 
   async clearAccountData(accountId) {
-    await this.run(`DELETE FROM nodes WHERE account_id = ?`, accountId);
-    await this.run(`DELETE FROM settings WHERE account_id = ?`, accountId);
-    await this.run(`DELETE FROM blobs WHERE account_id = ?`, accountId);
-    await this.run(`DELETE FROM shares WHERE account_id = ?`, accountId);
+    await this.repo.clearAccount(accountId);
     await this.deleteBlobPrefix(`b/${accountId}/`);
   }
 
@@ -529,34 +476,27 @@ export class HubCore {
 
   // A name given renames the link's file; otherwise a new link takes fallback.
   async ensureShare(accountId, blobId, name, fallback = '') {
-    const existing = (await this.one(`SELECT token FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId));
+    const existing = await this.repo.shareFor(accountId, blobId);
     if (existing) {
-      if (name) await this.run(`UPDATE shares SET name = ? WHERE token = ?`, String(name).slice(0, 200), existing.token);
+      if (name) await this.repo.renameShare(existing.token, String(name).slice(0, 200));
       return existing.token;
     }
     const token = randomToken(16);
-    await this.run(
-      `INSERT INTO shares (token, account_id, blob_id, name, created_at) VALUES (?, ?, ?, ?, ?)`,
-      token,
-      accountId,
-      blobId,
-      String(name || fallback || '').slice(0, 200),
-      Date.now()
-    );
+    await this.repo.addShare({ token, account_id: accountId, blob_id: blobId, name: String(name || fallback || '').slice(0, 200), created_at: Date.now() });
     return token;
   }
 
   async shareByToken(token) {
     if (!/^[0-9a-f]{8,64}$/i.test(String(token || ''))) return null;
-    return (await this.one(`SELECT * FROM shares WHERE token = ?`, token));
+    return this.repo.shareByToken(token);
   }
 
   async revokeShare(accountId, blobId) {
-    await this.run(`DELETE FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId);
+    await this.repo.deleteShares(accountId, blobId);
   }
 
   async listShares(accountId) {
-    return (await this.all(`SELECT * FROM shares WHERE account_id = ? ORDER BY created_at DESC`, accountId));
+    return this.repo.listShares(accountId);
   }
 
   /* ---------------- who is asking: Deluxe Main decides ---------------- */
@@ -726,7 +666,7 @@ export class HubCore {
     r('GET', '/api/legacy/data', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const settings = (await this.all(`SELECT key, json FROM settings WHERE account_id = ?`, who.userId)).map((row) => ({
+      const settings = (await this.repo.legacySettings(who.userId)).map((row) => ({
         key: row.key,
         value: JSON.parse(row.json),
       }));
@@ -736,8 +676,7 @@ export class HubCore {
     r('POST', '/api/legacy/data/done', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      await this.run(`DELETE FROM nodes WHERE account_id = ?`, who.userId);
-      await this.run(`DELETE FROM settings WHERE account_id = ?`, who.userId);
+      await this.repo.clearLegacyData(who.userId);
       return json(200, { ok: true });
     });
 
@@ -821,8 +760,7 @@ export class HubCore {
     r('GET', '/api/db/usage', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const row = (await this.one(`SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes FROM blobs WHERE account_id = ?`, who.userId));
-      return json(200, { files: Number(row.files) || 0, bytes: Number(row.bytes) || 0 });
+      return json(200, await this.repo.usage(who.userId));
     });
 
     /* ---- share links ---- */

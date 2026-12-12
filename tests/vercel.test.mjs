@@ -1,17 +1,15 @@
-// The Vercel server (server/vercel.js): the same Main and Hub code, with an async database
-// like Turso's. Run: node tests/vercel.test.mjs
+// The Vercel server (server/vercel.js): the same Main and Hub code on Postgres (Supabase). Run: node tests/vercel.test.mjs
 import assert from 'node:assert/strict';
 import { pbkdf2Sync, randomBytes } from 'node:crypto';
-import { createServer } from '../server/vercel.js';
-import { NodeSql } from './fakes.mjs';
+import { PGlite } from '@electric-sql/pglite';
+import { createServer, pgSql } from '../server/vercel.js';
 
-// Same database, but every call is a real async hop, like a network round trip.
-const remote = () => {
-  const db = new NodeSql();
-  return { exec: async (query, ...params) => { await new Promise((r) => setTimeout(r, 1)); return db.exec(query, ...params); } };
-};
+// One real Postgres (in-process) shared by Main and Hub, like one Supabase project: the
+// table prefixes keep their identical names (accounts, sessions, meta) apart.
+const pg = new PGlite();
+const query = (text, values) => pg.query(text, values, { parsers: { 20: Number, 1700: Number } });
 const O = 'https://drive.deluxemain.com';
-const handle = createServer({ mainSql: remote(), hubSql: remote(), env: { ALLOW_LOCALHOST: '0' } });
+const handle = createServer({ mainSql: pgSql(query, 'deluxe_main_'), hubSql: pgSql(query, 'deluxe_hub_'), env: { ALLOW_LOCALHOST: '0' } });
 const derive = (pw, s) => pbkdf2Sync(pw, Buffer.from(s, 'hex'), 120000, 32, 'sha256').toString('hex');
 async function call(method, p, { token, body, headers = {}, raw, viaRewrite } = {}) {
   const h = { ...headers };
@@ -59,4 +57,7 @@ assert.equal(r.status, 200);
 r = await call('GET', '/api/db/blobs/f1', { token: driveToken });
 assert.notEqual(r.status, 200, 'the file is gone');
 ok('deleting the account empties its files');
+r = await pg.query(`SELECT c.relname AS t, c.relrowsecurity AS rls FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r'`);
+assert.ok(r.rows.length >= 13 && r.rows.every((x) => x.t.startsWith('deluxe_') && x.rls), 'every table is prefixed and has row-level security on');
+ok('both servers share one database without clashing, and every table is closed to the public API');
 console.log(`all ${n} passed`);

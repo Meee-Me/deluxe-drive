@@ -1,5 +1,5 @@
 // The Deluxe data server on Vercel: the same Main and Hub code the Cloudflare Worker runs
-// (worker/main/core.js, worker/hub.js), with Turso (SQLite over HTTP) instead of Durable Objects.
+// (worker/main/core.js, worker/hub.js), with Supabase Postgres instead of Durable Objects.
 // shortcut: no live rooms (Arena stays on the Cloudflare Worker) and files go in the database, so
 // uploads are capped by Vercel's 4.5 MB request limit; move files to Vercel Blob if that bites.
 import { HubCore } from '../worker/hub.js';
@@ -54,25 +54,49 @@ export function createServer({ mainSql, hubSql, env }) {
   };
 }
 
-// Turso over HTTP, shaped like the Durable Object's sql.exec().
-export async function tursoSql(url, authToken) {
-  const { createClient } = await import('@libsql/client/web');
-  const db = createClient({ url, authToken });
+// SQLite's dialect (what the cores write) -> Postgres. Tables get a prefix ("deluxe_main_", "deluxe_hub_")
+// because Main and Hub both use the names meta/accounts/sessions, and the database may be shared with other apps.
+const TABLES = 'meta|accounts|nodes|settings|blobs|shares|sessions|link_codes|chunks|grants|device_codes|codes|data';
+export function toPostgres(query, prefix) {
+  let q = query;
+  const ignore = /^\s*INSERT OR IGNORE\b/i.test(q);
+  if (ignore) q = q.replace(/INSERT OR IGNORE/i, 'INSERT');
+  q = q.replace(new RegExp(`\\b(FROM|INTO|UPDATE|TABLE(?: IF NOT EXISTS)?|ON)\\s+(${TABLES})\\b`, 'gi'), (m, keyword, table) => `${keyword} ${prefix}${table}`);
+  q = q.replace(/\bINDEX IF NOT EXISTS (\w+)/i, (m, name) => `INDEX IF NOT EXISTS ${prefix}${name}`);
+  if (/^\s*(CREATE|ALTER)\b/i.test(q)) q = q.replace(/\bINTEGER\b/g, 'BIGINT').replace(/\bBLOB\b/g, 'BYTEA');
+  if (ignore) q += ' ON CONFLICT DO NOTHING';
+  let n = 0;
+  return q.replace(/'[^']*'|\?/g, (m) => (m === '?' ? `$${++n}` : m));
+}
+
+// query(text, params) -> Promise<{ rows }>: a pg Pool in production, PGlite in the tests.
+// Shaped like the Durable Object's sql.exec(), which is what the cores expect.
+export function pgSql(query, prefix) {
   return {
-    async exec(query, ...args) {
-      const result = await db.execute({ sql: query, args });
-      const rows = result.rows.map((row) => Object.fromEntries(result.columns.map((column, i) => [column, row[i]])));
+    async exec(text, ...params) {
+      const values = params.map((p) => (p instanceof ArrayBuffer ? new Uint8Array(p) : p));
+      const result = await query(toPostgres(text, prefix), values);
+      // Supabase exposes every table in public through its API: row-level security with no
+      // policies keeps these closed to it (the server's own connection bypasses it).
+      const created = /^\s*CREATE TABLE IF NOT EXISTS (\w+)/i.exec(text);
+      if (created) await query(`ALTER TABLE ${prefix}${created[1]} ENABLE ROW LEVEL SECURITY`, []);
+      const rows = result.rows.map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, typeof v === 'bigint' ? Number(v) : v])));
       return { toArray: () => rows };
     },
   };
 }
 
+async function poolQuery(url) {
+  const { default: pg } = await import('pg');
+  pg.types.setTypeParser(20, Number); // bigint (timestamps, sizes) -> number
+  pg.types.setTypeParser(1700, Number); // numeric (SUM of bigint) -> number
+  const pool = new pg.Pool({ connectionString: url.replace(/[?&]sslmode=\w+/, ''), ssl: { rejectUnauthorized: false }, max: 2 });
+  return (text, values) => pool.query(text, values);
+}
+
 let ready = null;
 export function serverFromEnv(env = process.env) {
-  const need = ['TURSO_MAIN_URL', 'TURSO_MAIN_TOKEN', 'TURSO_HUB_URL', 'TURSO_HUB_TOKEN'].filter((name) => !env[name]);
-  if (need.length) return Promise.resolve(async () => fail(503, `The server is not set up: add ${need.join(', ')} in Vercel.`));
-  ready = ready || Promise.all([tursoSql(env.TURSO_MAIN_URL, env.TURSO_MAIN_TOKEN), tursoSql(env.TURSO_HUB_URL, env.TURSO_HUB_TOKEN)]).then(
-    ([mainSql, hubSql]) => createServer({ mainSql, hubSql, env })
-  );
+  if (!env.SUPABASE_DB_URL) return Promise.resolve(async () => fail(503, 'The server is not set up: add SUPABASE_DB_URL in Vercel.'));
+  ready = ready || poolQuery(env.SUPABASE_DB_URL).then((query) => createServer({ mainSql: pgSql(query, 'deluxe_main_'), hubSql: pgSql(query, 'deluxe_hub_'), env }));
   return ready;
 }

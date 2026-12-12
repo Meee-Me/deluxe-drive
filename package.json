@@ -2,5 +2,10 @@
   "name": "deluxe-drive",
   "private": true,
   "type": "module",
-  "dependencies": { "@libsql/client": "^0.15.0" }
+  "dependencies": {
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.0"
+  }
 }

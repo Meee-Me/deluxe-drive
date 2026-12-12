@@ -23,11 +23,11 @@ function withCors(request, response) {
 const fail = (status, error) => new Response(JSON.stringify({ error }), { status, headers: { 'Content-Type': 'application/json' } });
 
 // mainSql / hubSql: { exec(query, ...params) -> Promise<{ toArray() }> }, the shape the cores expect.
-export function createServer({ mainSql, hubSql, env }) {
+export function createServer({ mainSql, hubSql, env, store }) {
   const main = new MainCore(mainSql, env, { drive: (path, init = {}) => hub.handle(new Request(`${INTERNAL}${path}`, init)) });
   const hub = new HubCore(hubSql, env, {
     // Files go to Vercel Blob when it is connected, otherwise into the database.
-    store: env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined,
+    store: store || (env.BLOB_READ_WRITE_TOKEN ? blobStore() : undefined),
     verify: (token) => main.handle(new Request(`${INTERNAL}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })),
   });
 

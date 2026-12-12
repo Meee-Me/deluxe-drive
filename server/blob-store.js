@@ -1,4 +1,5 @@
 import * as blob from '@vercel/blob';
+import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
 
 // Drive file bytes in a PRIVATE Vercel Blob store (same interface as the hub's R2 store).
 // shortcut: a range is asked for with a Range header; if Blob ignores it, the stream is trimmed here, slower for big seeks.
@@ -6,6 +7,16 @@ export function blobStore() {
   const missing = (error) => error && (error.name === 'BlobNotFoundError' || /not.?found/i.test(error.message || ''));
   return {
     name: 'blob',
+
+    // Big files skip the 4.5 MB function limit: the browser uploads straight to Blob with this one-file, 10-minute token.
+    directToken: (key, size) => generateClientTokenFromReadWriteToken({
+      token: process.env.BLOB_READ_WRITE_TOKEN, pathname: key, maximumSizeInBytes: size,
+      allowOverwrite: true, addRandomSuffix: false, validUntil: Date.now() + 10 * 60 * 1000,
+    }),
+
+    async size(key) {
+      try { return (await blob.head(key)).size; } catch (error) { if (missing(error)) return null; throw error; }
+    },
 
     async put(key, body) {
       const data = body && typeof body.getReader === 'function' ? body : body ? new Blob([body]) : '';

@@ -339,6 +339,15 @@ export const remote = {
   },
 
   async putBlob(id, blob) {
+    // Over Vercel's 4.5 MB request limit: upload straight to Vercel Blob, then tell the server.
+    if (blob && blob.size > 4 * 1024 * 1024 && state.server && state.server.limits && state.server.limits.direct) {
+      const mime = blob.type || 'application/octet-stream';
+      const grant = await driveJson(`/api/db/blobs/${encodeURIComponent(id)}/direct`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ size: blob.size }) });
+      const { put } = await import('https://esm.sh/@vercel/blob@2.9.0/client');
+      await put(grant.pathname, blob, { access: 'private', token: grant.token, contentType: mime, multipart: true });
+      await driveJson(`/api/db/blobs/${encodeURIComponent(id)}/commit`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ mime, name: blob.name || '' }) });
+      return true;
+    }
     const headers = { 'Content-Type': (blob && blob.type) || 'application/octet-stream' };
     if (blob && blob.name) headers['X-Deluxe-Name'] = encodeURIComponent(blob.name);
     const response = await driveCall(`/api/db/blobs/${encodeURIComponent(id)}`, { method: 'PUT', headers, body: blob });

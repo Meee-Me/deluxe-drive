@@ -456,7 +456,10 @@ export class HubCore {
       object = await this.files.put(key, buffer, { httpMetadata: { contentType: cleanMime } });
     }
 
-    const size = Number(object && object.size) || 0;
+    return this.recordBlob(accountId, blobId, Number(object && object.size) || 0, cleanMime, name);
+  }
+
+  async recordBlob(accountId, blobId, size, cleanMime, name) {
     await this.run(
       `INSERT INTO blobs (account_id, id, mime, size, updated_at, name) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT (account_id, id) DO UPDATE SET mime = excluded.mime, size = excluded.size,
@@ -669,7 +672,7 @@ export class HubCore {
         accounts: 'deluxe-main',
         // Deluxe Main's website (on Vercel), where people sign in.
         main: String(this.env.MAIN_SITE || 'https://deluxemain.com').replace(/\/+$/, ''),
-        limits: { uploadBytes: this.maxUpload },
+        limits: { uploadBytes: this.maxUpload, direct: !!this.files.directToken },
       })
     );
 
@@ -750,6 +753,34 @@ export class HubCore {
         return json(403, { error: 'Max artifacts open only in Deluxe Drive.', code: 'drive-only' });
       }
       return this.streamBlob(request, info, info.name || params.id, false);
+    });
+
+    // Big files (Vercel only): the browser uploads straight to Blob with a token from here, then calls commit.
+    r('POST', '/api/db/blobs/:id/direct', async ({ request, params }) => {
+      const [who, denied] = await this.need(request);
+      if (denied) return denied;
+      const key = this.blobKey(who.userId, params.id);
+      if (!key) return json(400, { error: 'That file id is not valid.' });
+      if (!this.files.directToken) return json(501, { error: 'Direct uploads are not available here.' });
+      const body = await request.json().catch(() => ({}));
+      const size = Number(body.size) || 0;
+      if (size <= 0 || size > this.maxUpload) return json(413, { error: 'That file is too large for this server.' });
+      if (who.addOnly && (await this.blobInfo(who.userId, params.id))) return json(409, { error: 'That file is already there.', code: 'exists' });
+      return json(200, { pathname: key, token: await this.files.directToken(key, size) });
+    });
+
+    r('POST', '/api/db/blobs/:id/commit', async ({ request, params }) => {
+      const [who, denied] = await this.need(request);
+      if (denied) return denied;
+      const key = this.blobKey(who.userId, params.id);
+      if (!key || !this.files.size) return json(400, { error: 'That file id is not valid.' });
+      const body = await request.json().catch(() => ({}));
+      const size = await this.files.size(key);
+      if (size === null) return json(404, { error: 'The upload did not arrive.' });
+      if (size > this.maxUpload) { await this.files.delete(key); return json(413, { error: 'That file is too large for this server.' }); }
+      const mime = String(body.mime || 'application/octet-stream').slice(0, 120);
+      await this.recordBlob(who.userId, params.id, size, mime, String(body.name || ''));
+      return json(201, { ok: true, id: params.id, size, mime });
     });
 
     r('PUT', '/api/db/blobs/:id', async ({ request, params }) => {

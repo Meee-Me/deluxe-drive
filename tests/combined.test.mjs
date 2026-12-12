@@ -19,12 +19,12 @@ const ok = (m) => console.log(`ok ${++n} ${m}`);
 
 let r = await call('GET', '/main/connect?return=x');
 assert.equal(r.status, 302);
-assert.equal(r.headers.get('location'), 'https://deluxe-main.vercel.app/connect?return=x', 'Main pages are on Vercel');
+assert.equal(r.headers.get('location'), 'https://deluxemain.com/connect?return=x', 'Main pages are on Vercel');
 r = await call('GET', '/main/api/health');
 assert.equal((await r.json()).name, 'Deluxe Main');
 assert.equal(r.headers.get('access-control-allow-origin'), '*');
 r = await call('GET', '/api/health');
-assert.equal((await r.json()).main, 'https://deluxe-main.vercel.app');
+assert.equal((await r.json()).main, 'https://deluxemain.com');
 ok('one Worker keeps Main data and Drive; Main pages redirect to Vercel');
 
 const salt = randomBytes(16).toString('hex'), hash = derive('password123', salt);

@@ -1697,7 +1697,7 @@ async function signOutDrive() {
 const CREDITS_SITES = [
   {
     name: 'Deluxe Main',
-    url: 'https://deluxe-main.vercel.app/',
+    url: 'https://deluxemain.com/',
     label: 'Your Deluxe account',
   },
   {

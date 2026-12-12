@@ -21,7 +21,7 @@ import { Arena } from './arena.js';
 export { Arena };
 
 const INTERNAL = 'https://deluxe.internal';
-const DEFAULT_MAIN_SITE = 'https://deluxe-main.vercel.app';
+const DEFAULT_MAIN_SITE = 'https://deluxemain.com';
 
 function mainStub(env) {
   return env.MAIN.get(env.MAIN.idFromName('deluxe-main'));

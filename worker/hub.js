@@ -661,7 +661,7 @@ export class HubCore {
         version: 'worker 3',
         accounts: 'deluxe-main',
         // Deluxe Main's website (on Vercel), where people sign in.
-        main: String(this.env.MAIN_SITE || 'https://deluxe-main.vercel.app').replace(/\/+$/, ''),
+        main: String(this.env.MAIN_SITE || 'https://deluxemain.com').replace(/\/+$/, ''),
         limits: { uploadBytes: this.maxUpload },
       })
     );

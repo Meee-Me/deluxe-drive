@@ -30,12 +30,15 @@
   ],
 
   "vars": {
-    // Deluxe Main's website (on Vercel). People sign in there.
-    "MAIN_SITE": "https://deluxe-main.vercel.app",
-    // Extra website addresses allowed to sign in, as JSON, e.g.
-    // {"mail": ["https://deluxe-mail.vercel.app"]}
-    "APP_ORIGINS": "{}"
+    // Deluxe Main's website (on Cloudflare). People sign in there.
+    "MAIN_SITE": "https://deluxemain.com",
+    // Extra website addresses allowed to sign in, as JSON: each site's deluxemain.com
+    // address, added to the older vercel.app / netlify.app ones listed in worker/main/apps.js.
+    "APP_ORIGINS": "{\"drive\":[\"https://drive.deluxemain.com\"],\"docs\":[\"https://docs.deluxemain.com\"],\"mail\":[\"https://mail.deluxemain.com\"],\"meet\":[\"https://meet.deluxemain.com\"],\"workspace\":[\"https://workspace.deluxemain.com\"],\"search\":[\"https://search.deluxemain.com\"],\"convert\":[\"https://convert.deluxemain.com\"],\"transfer\":[\"https://transfer.deluxemain.com\"],\"edit\":[\"https://edit.deluxemain.com\"],\"translate\":[\"https://translate.deluxemain.com\"],\"youtube\":[\"https://youtube.deluxemain.com\"],\"max\":[\"https://max.deluxemain.com\"],\"kickoff\":[\"https://kickoff.deluxemain.com\"],\"advocate\":[\"https://advocate.deluxemain.com\"]}"
   },
+
+  // Deluxe Drive's own address.
+  "routes": [{ "pattern": "drive.deluxemain.com", "custom_domain": true }],
   // Secrets (npx wrangler secret put NAME): APP_KEY_MAIL, the key Deluxe Mail's
   // server uses to save mail in Deluxe Main.
 

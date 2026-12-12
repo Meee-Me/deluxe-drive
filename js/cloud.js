@@ -13,7 +13,7 @@
 
 // Deluxe Main is on Vercel; its /api addresses reach the Deluxe data server.
 const DEFAULT_MAIN = 'https://deluxemain.com';
-const DEFAULT_SERVER = 'https://deluxe-drive.deluxelordd.workers.dev';
+const DEFAULT_SERVER = 'https://drive.deluxemain.com';
 // Where Deluxe Docs lives. Opening a document there passes a share link.
 export const DOCS_URL = 'https://deluxe-docs-qtp5.vercel.app';
 

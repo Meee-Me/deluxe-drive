@@ -182,19 +182,19 @@ class SqlStore {
   }
 
   async put(key, body) {
-    this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
+    await this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
     const buffer = new Uint8Array(CHUNK);
     let filled = 0;
     let index = 0;
     let size = 0;
 
-    const flush = () => {
+    const flush = async () => {
       if (!filled) return;
-      this.sql.exec(`INSERT INTO chunks (key, idx, data) VALUES (?, ?, ?)`, key, index, buffer.slice(0, filled).buffer);
+      await this.sql.exec(`INSERT INTO chunks (key, idx, data) VALUES (?, ?, ?)`, key, index, buffer.slice(0, filled).buffer);
       index += 1;
       filled = 0;
     };
-    const feed = (bytes) => {
+    const feed = async (bytes) => {
       let offset = 0;
       while (offset < bytes.length) {
         const take = Math.min(CHUNK - filled, bytes.length - offset);
@@ -202,7 +202,7 @@ class SqlStore {
         filled += take;
         offset += take;
         size += take;
-        if (filled === CHUNK) flush();
+        if (filled === CHUNK) await flush();
       }
     };
 
@@ -212,21 +212,21 @@ class SqlStore {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
-          feed(toBytes(value));
+          await feed(toBytes(value));
         }
       } else if (body) {
-        feed(toBytes(body));
+        await feed(toBytes(body));
       }
-      flush();
+      await flush();
     } catch (error) {
-      this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
+      await this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
       throw error;
     }
     return { size };
   }
 
   async get(key, options) {
-    const total = this.sql.exec(`SELECT COALESCE(SUM(LENGTH(data)), 0) AS n FROM chunks WHERE key = ?`, key).toArray()[0].n;
+    const total = (await this.sql.exec(`SELECT COALESCE(SUM(LENGTH(data)), 0) AS n FROM chunks WHERE key = ?`, key)).toArray()[0].n;
     if (!total) return null;
 
     const start = options && options.range ? options.range.offset : 0;
@@ -235,13 +235,13 @@ class SqlStore {
     const sql = this.sql;
 
     const body = new ReadableStream({
-      pull(controller) {
+      async pull(controller) {
         if (position >= end) {
           controller.close();
           return;
         }
         const index = Math.floor(position / CHUNK);
-        const row = sql.exec(`SELECT data FROM chunks WHERE key = ? AND idx = ?`, key, index).toArray()[0];
+        const row = (await sql.exec(`SELECT data FROM chunks WHERE key = ? AND idx = ?`, key, index)).toArray()[0];
         if (!row) {
           controller.error(new Error('A stored file is missing a piece.'));
           return;
@@ -257,11 +257,11 @@ class SqlStore {
   }
 
   async delete(keys) {
-    for (const key of [].concat(keys)) this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
+    for (const key of [].concat(keys)) await this.sql.exec(`DELETE FROM chunks WHERE key = ?`, key);
   }
 
   async deletePrefix(prefix) {
-    this.sql.exec(`DELETE FROM chunks WHERE substr(key, 1, ?) = ?`, prefix.length, prefix);
+    await this.sql.exec(`DELETE FROM chunks WHERE substr(key, 1, ?) = ?`, prefix.length, prefix);
   }
 }
 
@@ -308,12 +308,6 @@ export class HubCore {
     this.verified = new Map();
     this.verifyCall = options.verify || null;
     this.store = null;
-    for (const statement of SCHEMA) this.sql.exec(statement);
-    try {
-      this.sql.exec(`ALTER TABLE blobs ADD COLUMN name TEXT`);
-    } catch (error) {
-      /* already there */
-    }
     this.store = this.env.FILES ? new R2Store(this.env.FILES) : new SqlStore(this.sql);
     this.routes = [];
     this.defineRoutes();
@@ -321,16 +315,29 @@ export class HubCore {
 
   /* ---------------- storage helpers ---------------- */
 
-  all(query, ...params) {
-    return this.sql.exec(query, ...params).toArray();
+  // Creates the tables once, on the first request (the database may be remote, so this cannot run in the constructor).
+  init() {
+    this.ready = this.ready || (async () => {
+      for (const statement of SCHEMA) await this.sql.exec(statement);
+      try {
+        await this.sql.exec(`ALTER TABLE blobs ADD COLUMN name TEXT`);
+      } catch (error) {
+        /* already there */
+      }
+    })();
+    return this.ready;
   }
 
-  one(query, ...params) {
-    return this.all(query, ...params)[0] || null;
+  async all(query, ...params) {
+    return (await this.sql.exec(query, ...params)).toArray();
   }
 
-  run(query, ...params) {
-    this.sql.exec(query, ...params);
+  async one(query, ...params) {
+    return (await this.all(query, ...params))[0] || null;
+  }
+
+  async run(query, ...params) {
+    await this.sql.exec(query, ...params);
   }
 
   get files() {
@@ -356,15 +363,15 @@ export class HubCore {
     return { id: account.id, name: account.name, salt: account.salt };
   }
 
-  accountById(id) {
+  async accountById(id) {
     if (!ID_PATTERN.test(String(id || ''))) return null;
-    return this.one(`SELECT * FROM accounts WHERE id = ?`, id);
+    return (await this.one(`SELECT * FROM accounts WHERE id = ?`, id));
   }
 
-  accountByName(name) {
+  async accountByName(name) {
     const clean = String(name || '').trim().toLowerCase();
     if (!clean) return null;
-    return this.one(`SELECT * FROM accounts WHERE name_lc = ?`, clean);
+    return (await this.one(`SELECT * FROM accounts WHERE name_lc = ?`, clean));
   }
 
   // A name nobody owns still gets a plausible looking record, so asking for it
@@ -373,11 +380,11 @@ export class HubCore {
   async fakeAccount(name) {
     let secret = this.env.DELUXE_FAKE_SECRET || '';
     if (!secret) {
-      const row = this.one(`SELECT value FROM meta WHERE key = 'fake-secret'`);
+      const row = (await this.one(`SELECT value FROM meta WHERE key = 'fake-secret'`));
       if (row) secret = row.value;
       else {
         secret = randomToken(24);
-        this.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('fake-secret', ?)`, secret);
+        await this.run(`INSERT OR IGNORE INTO meta (key, value) VALUES ('fake-secret', ?)`, secret);
       }
     }
     const clean = String(name || '').trim().slice(0, 24);
@@ -389,12 +396,12 @@ export class HubCore {
   // An old account hands itself to Deluxe Main: the password hash must match.
   // The account row goes; its files, and its old file list (until the page
   // has moved it to Deluxe Main), stay under the same id.
-  claimLegacy(name, hash) {
-    const account = this.accountByName(name);
+  async claimLegacy(name, hash) {
+    const account = (await this.accountByName(name));
     if (!account || !safeEqual(account.hash, String(hash || ''))) return null;
-    this.run(`DELETE FROM accounts WHERE id = ?`, account.id);
-    this.run(`DELETE FROM sessions WHERE user_id = ?`, account.id);
-    this.run(`DELETE FROM link_codes WHERE account_id = ?`, account.id);
+    await this.run(`DELETE FROM accounts WHERE id = ?`, account.id);
+    await this.run(`DELETE FROM sessions WHERE user_id = ?`, account.id);
+    await this.run(`DELETE FROM link_codes WHERE account_id = ?`, account.id);
     return { id: account.id, name: account.name, salt: account.salt };
   }
 
@@ -420,14 +427,14 @@ export class HubCore {
 
   /* ---------------- nodes and settings ---------------- */
 
-  listNodes(accountId) {
-    return this.all(`SELECT json FROM nodes WHERE account_id = ?`, accountId).map((row) => JSON.parse(row.json));
+  async listNodes(accountId) {
+    return (await this.all(`SELECT json FROM nodes WHERE account_id = ?`, accountId)).map((row) => JSON.parse(row.json));
   }
 
   /* ---------------- file contents ---------------- */
 
-  blobInfo(accountId, blobId) {
-    const row = this.one(`SELECT mime, size, updated_at, name FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId);
+  async blobInfo(accountId, blobId) {
+    const row = (await this.one(`SELECT mime, size, updated_at, name FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId));
     const key = this.blobKey(accountId, blobId);
     if (!row || !key) return null;
     return { key, size: Number(row.size) || 0, mime: row.mime || 'application/octet-stream', updatedAt: row.updated_at, name: row.name || '' };
@@ -450,7 +457,7 @@ export class HubCore {
     }
 
     const size = Number(object && object.size) || 0;
-    this.run(
+    await this.run(
       `INSERT INTO blobs (account_id, id, mime, size, updated_at, name) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT (account_id, id) DO UPDATE SET mime = excluded.mime, size = excluded.size,
          updated_at = excluded.updated_at, name = excluded.name`,
@@ -468,16 +475,16 @@ export class HubCore {
     const key = this.blobKey(accountId, blobId);
     if (!key) return false;
     await this.files.delete(key);
-    this.run(`DELETE FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId);
-    this.revokeShare(accountId, blobId);
+    await this.run(`DELETE FROM blobs WHERE account_id = ? AND id = ?`, accountId, blobId);
+    (await this.revokeShare(accountId, blobId));
     return true;
   }
 
   async clearAccountData(accountId) {
-    this.run(`DELETE FROM nodes WHERE account_id = ?`, accountId);
-    this.run(`DELETE FROM settings WHERE account_id = ?`, accountId);
-    this.run(`DELETE FROM blobs WHERE account_id = ?`, accountId);
-    this.run(`DELETE FROM shares WHERE account_id = ?`, accountId);
+    await this.run(`DELETE FROM nodes WHERE account_id = ?`, accountId);
+    await this.run(`DELETE FROM settings WHERE account_id = ?`, accountId);
+    await this.run(`DELETE FROM blobs WHERE account_id = ?`, accountId);
+    await this.run(`DELETE FROM shares WHERE account_id = ?`, accountId);
     await this.deleteBlobPrefix(`b/${accountId}/`);
   }
 
@@ -518,14 +525,14 @@ export class HubCore {
   /* ---------------- share links ---------------- */
 
   // A name given renames the link's file; otherwise a new link takes fallback.
-  ensureShare(accountId, blobId, name, fallback = '') {
-    const existing = this.one(`SELECT token FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId);
+  async ensureShare(accountId, blobId, name, fallback = '') {
+    const existing = (await this.one(`SELECT token FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId));
     if (existing) {
-      if (name) this.run(`UPDATE shares SET name = ? WHERE token = ?`, String(name).slice(0, 200), existing.token);
+      if (name) await this.run(`UPDATE shares SET name = ? WHERE token = ?`, String(name).slice(0, 200), existing.token);
       return existing.token;
     }
     const token = randomToken(16);
-    this.run(
+    await this.run(
       `INSERT INTO shares (token, account_id, blob_id, name, created_at) VALUES (?, ?, ?, ?, ?)`,
       token,
       accountId,
@@ -536,17 +543,17 @@ export class HubCore {
     return token;
   }
 
-  shareByToken(token) {
+  async shareByToken(token) {
     if (!/^[0-9a-f]{8,64}$/i.test(String(token || ''))) return null;
-    return this.one(`SELECT * FROM shares WHERE token = ?`, token);
+    return (await this.one(`SELECT * FROM shares WHERE token = ?`, token));
   }
 
-  revokeShare(accountId, blobId) {
-    this.run(`DELETE FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId);
+  async revokeShare(accountId, blobId) {
+    await this.run(`DELETE FROM shares WHERE account_id = ? AND blob_id = ?`, accountId, blobId);
   }
 
-  listShares(accountId) {
-    return this.all(`SELECT * FROM shares WHERE account_id = ? ORDER BY created_at DESC`, accountId);
+  async listShares(accountId) {
+    return (await this.all(`SELECT * FROM shares WHERE account_id = ? ORDER BY created_at DESC`, accountId));
   }
 
   /* ---------------- who is asking: Deluxe Main decides ---------------- */
@@ -689,20 +696,20 @@ export class HubCore {
       const body = await readJsonBody(request);
       const name = String(body.name || '').trim();
       if (!name) return json(400, { error: 'Type your account name.' });
-      const account = this.accountByName(name);
+      const account = (await this.accountByName(name));
       return json(200, account ? this.publicAccount(account) : await this.fakeAccount(name));
     });
 
     r('POST', '/api/legacy/exists', async ({ request }) => {
       const body = await readJsonBody(request);
-      return json(200, { exists: !!this.accountByName(body.name) });
+      return json(200, { exists: !!(await this.accountByName(body.name)) });
     });
 
     r('POST', '/api/legacy/claim', async ({ request }) => {
       const body = await readJsonBody(request);
       const key = `claim:${String(body.name || '').trim().toLowerCase()}`;
       if (this.tooManyFailures(key)) return json(429, { error: 'Too many wrong tries. Wait a few minutes.' });
-      const moved = this.claimLegacy(body.name, body.hash);
+      const moved = (await this.claimLegacy(body.name, body.hash));
       if (!moved) {
         this.noteFailure(key);
         return json(401, { error: 'That account did not match.', code: 'unauthorized' });
@@ -716,18 +723,18 @@ export class HubCore {
     r('GET', '/api/legacy/data', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const settings = this.all(`SELECT key, json FROM settings WHERE account_id = ?`, who.userId).map((row) => ({
+      const settings = (await this.all(`SELECT key, json FROM settings WHERE account_id = ?`, who.userId)).map((row) => ({
         key: row.key,
         value: JSON.parse(row.json),
       }));
-      return json(200, { nodes: this.listNodes(who.userId), settings });
+      return json(200, { nodes: (await this.listNodes(who.userId)), settings });
     });
 
     r('POST', '/api/legacy/data/done', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      this.run(`DELETE FROM nodes WHERE account_id = ?`, who.userId);
-      this.run(`DELETE FROM settings WHERE account_id = ?`, who.userId);
+      await this.run(`DELETE FROM nodes WHERE account_id = ?`, who.userId);
+      await this.run(`DELETE FROM settings WHERE account_id = ?`, who.userId);
       return json(200, { ok: true });
     });
 
@@ -736,7 +743,7 @@ export class HubCore {
     r('GET', '/api/db/blobs/:id', async ({ request, params }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const info = this.blobInfo(who.userId, params.id);
+      const info = (await this.blobInfo(who.userId, params.id));
       if (!info) return json(404, { error: 'That file has no stored data.' });
       // Max artifacts (.maxart) open only inside Deluxe Drive itself, never in other apps.
       if (isMaxart(info) && who.app !== 'drive' && who.app !== 'main') {
@@ -751,7 +758,7 @@ export class HubCore {
       if (Number(request.headers.get('content-length') || 0) > this.maxUpload) {
         return json(413, { error: 'That file is too large for this server.' });
       }
-      if (who.addOnly && this.blobInfo(who.userId, params.id)) {
+      if (who.addOnly && (await this.blobInfo(who.userId, params.id))) {
         return json(409, { error: 'That file is already there.', code: 'exists' });
       }
       const mime = String(request.headers.get('x-deluxe-mime') || request.headers.get('content-type') || 'application/octet-stream');
@@ -783,7 +790,7 @@ export class HubCore {
     r('GET', '/api/db/usage', async ({ request }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const row = this.one(`SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes FROM blobs WHERE account_id = ?`, who.userId);
+      const row = (await this.one(`SELECT COUNT(*) AS files, COALESCE(SUM(size), 0) AS bytes FROM blobs WHERE account_id = ?`, who.userId));
       return json(200, { files: Number(row.files) || 0, bytes: Number(row.bytes) || 0 });
     });
 
@@ -792,19 +799,19 @@ export class HubCore {
     r('POST', '/api/files/:id/share', async ({ request, params, url }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      const info = this.blobInfo(who.userId, params.id);
+      const info = (await this.blobInfo(who.userId, params.id));
       if (!info) return json(404, { error: 'That file is not here.' });
       if (isMaxart(info)) return json(403, { error: 'Max artifacts open only in Deluxe Drive, so they cannot be shared.', code: 'drive-only' });
       const body = await readJsonBody(request);
-      const token = this.ensureShare(who.userId, params.id, String(body.name || '').slice(0, 200), info.name || params.id);
-      const name = this.shareByToken(token).name;
+      const token = (await this.ensureShare(who.userId, params.id, String(body.name || '').slice(0, 200), info.name || params.id));
+      const name = (await this.shareByToken(token)).name;
       return json(200, { token, path: `/s/${token}`, url: `${origin(url)}/s/${token}`, name });
     });
 
     r('DELETE', '/api/files/:id/share', async ({ request, params }) => {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
-      this.revokeShare(who.userId, params.id);
+      (await this.revokeShare(who.userId, params.id));
       return json(200, { ok: true });
     });
 
@@ -812,7 +819,7 @@ export class HubCore {
       const [who, denied] = await this.need(request);
       if (denied) return denied;
       return json(200, {
-        shares: this.listShares(who.userId).map((share) => ({
+        shares: (await this.listShares(who.userId)).map((share) => ({
           token: share.token,
           name: share.name,
           fileId: share.blob_id,
@@ -832,14 +839,15 @@ export class HubCore {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return json(405, { error: 'Only reading is allowed here.' });
     }
-    const share = this.shareByToken(token);
+    const share = (await this.shareByToken(token));
     if (!share) return text(404, 'Not found');
-    const info = this.blobInfo(share.account_id, share.blob_id);
+    const info = (await this.blobInfo(share.account_id, share.blob_id));
     if (!info) return text(404, 'Not found');
     return this.streamBlob(request, info, share.name || info.name || share.blob_id, false);
   }
 
   async handle(request) {
+    await this.init();
     try {
       const url = new URL(request.url);
       const segments = url.pathname.split('/').filter(Boolean).map(decodeSegment);

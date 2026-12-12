@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    { "source": "/main/api/:path*", "destination": "/api/s?__path=/main/api/:path*" },
+    { "source": "/api/:path*", "destination": "/api/s?__path=/api/:path*" },
+    { "source": "/s/:path*", "destination": "/api/s?__path=/s/:path*" }
+  ],
+  "functions": { "api/s.js": { "maxDuration": 30 } }
+}

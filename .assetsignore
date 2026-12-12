@@ -9,3 +9,6 @@ README.md
 node_modules
 .github/
 vercel.json
+server/
+api/
+package.json

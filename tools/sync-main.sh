@@ -7,5 +7,7 @@ set -e
 SRC="${1:-../Deluxe-Main}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$here/worker/main"
-cp "$SRC/worker/core.js" "$SRC/worker/apps.js" "$here/worker/main/"
-echo "Copied Deluxe Main's server from $SRC"
+# Not core.js: this repo's worker/main/core.js is its own (it takes options.repo, so Main can run on Blob).
+# Deluxe-Main's worker/core.js is the old SQL-only copy and breaks every request here.
+cp "$SRC/worker/apps.js" "$here/worker/main/"
+echo "Copied Deluxe Main's app list from $SRC (core.js is kept as it is)"

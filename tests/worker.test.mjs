@@ -22,6 +22,7 @@ const keys = new Map([
   ['k_convert', { user: { id: 'u_a', name: 'Shivad' }, app: 'convert' }],
   ['k_max', { user: { id: 'u_a', name: 'Shivad' }, app: 'max' }],
   ['k_transfer', { user: { id: 'u_a', name: 'Shivad' }, app: 'transfer' }],
+  ['k_workspace', { user: { id: 'u_a', name: 'Shivad' }, app: 'workspace' }],
 ]);
 let mainCalls = 0;
 let mainDown = false;
@@ -166,6 +167,17 @@ assert.equal((await call('DELETE', '/api/db/blobs/tr_1', { token: 'k_transfer' }
 assert.equal((await call('GET', '/api/db/blobs/tr_1', { token: T })).status, 200, 'the owner sees it');
 await call('DELETE', '/api/db/blobs/tr_1', { token: T });
 ok('transfer key only adds new files');
+
+// Deluxe Workspace keeps its backup files here, named ws-…, and touches nothing else
+assert.equal((await call('PUT', '/api/db/blobs/ws-abc123', { token: 'k_workspace', raw: new Uint8Array(5), headers: { 'Content-Length': '5' } })).status, 201);
+assert.equal((await call('PUT', '/api/db/blobs/ws-abc123', { token: 'k_workspace', raw: new Uint8Array(6), headers: { 'Content-Length': '6' } })).status, 201, 'same content-addressed name can be written again');
+assert.equal((await call('GET', '/api/db/blobs/ws-abc123', { token: 'k_workspace' })).status, 200);
+assert.equal((await call('PUT', '/api/db/blobs/notmine', { token: 'k_workspace', raw: new Uint8Array(1), headers: { 'Content-Length': '1' } })).status, 403, 'only ws- names');
+assert.equal((await call('GET', '/api/db/blobs/art_1', { token: 'k_workspace' })).status, 403, 'cannot read your other files');
+assert.equal((await call('GET', '/api/db/usage', { token: 'k_workspace' })).status, 403, 'nothing but blobs');
+assert.equal((await call('DELETE', '/api/db/blobs/ws-abc123', { token: 'k_workspace' })).status, 200);
+assert.equal((await call('GET', '/api/db/blobs/ws-abc123', { token: T })).status, 404);
+ok('workspace key only keeps ws- backup files');
 
 // accounts are isolated
 assert.equal((await call('GET', '/api/db/blobs/f_1', { token: 'k_other' })).status, 404);

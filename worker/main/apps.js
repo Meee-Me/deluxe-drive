@@ -89,7 +89,7 @@ export const APPS = {
     reads: [],
   },
   max: {
-    name: 'Max',
+    name: 'Max AI',
     about: 'An AI that thinks it through',
     url: 'https://max.deluxemain.com',
     origins: ['https://max.deluxemain.com', 'https://learning-ai-lilac.vercel.app'],

@@ -586,6 +586,12 @@ export class HubCore {
       if ((request.method === 'GET' || request.method === 'HEAD') && /^\/api\/db\/blobs\/[^/]+$/.test(path)) return [who, null];
       return [null, json(403, { error: 'Max Tutor can only open and add files.', code: 'add-only' })];
     }
+    // Deluxe Workspace keeps the files that do not fit in Deluxe Main here, as blobs named ws-<id>, and may touch nothing else.
+    if (who.app === 'workspace') {
+      const path = new URL(request.url).pathname;
+      if (/^\/api\/db\/blobs\/ws-[A-Za-z0-9]{1,60}$/.test(path) && ['GET', 'HEAD', 'PUT', 'DELETE'].includes(request.method)) return [who, null];
+      return [null, json(403, { error: 'Deluxe Workspace can only keep its own backup files here.', code: 'forbidden' })];
+    }
     // Deluxe Transfer may only upload new files ("Save to Deluxe Drive").
     if (who.app === 'transfer') {
       const path = new URL(request.url).pathname;

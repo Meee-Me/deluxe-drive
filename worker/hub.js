@@ -579,12 +579,12 @@ export class HubCore {
       if ((request.method === 'GET' || request.method === 'HEAD') && /^\/api\/db\/blobs\/[^/]+$/.test(path)) return [who, null];
       return [null, json(403, { error: 'Deluxe Convert can only open and add files.', code: 'add-only' })];
     }
-    // Max Tutor may save the code projects he writes as new files, and open files to work on, read only.
+    // Max may save the code projects he writes as new files, and open files to work on, read only.
     if (who.app === 'max') {
       const path = new URL(request.url).pathname;
       if (request.method === 'PUT' && /^\/api\/db\/blobs\/[^/]+$/.test(path)) return [{ ...who, addOnly: true }, null];
       if ((request.method === 'GET' || request.method === 'HEAD') && /^\/api\/db\/blobs\/[^/]+$/.test(path)) return [who, null];
-      return [null, json(403, { error: 'Max Tutor can only open and add files.', code: 'add-only' })];
+      return [null, json(403, { error: 'Max can only open and add files.', code: 'add-only' })];
     }
     // Deluxe Workspace keeps the files that do not fit in Deluxe Main here, as blobs named ws-<id>, and may touch nothing else.
     if (who.app === 'workspace') {
